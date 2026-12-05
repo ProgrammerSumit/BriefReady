@@ -1,0 +1,45 @@
+@import "tailwindcss";
+
+@theme inline {
+  --font-sans: var(--font-sans);
+  --font-serif: var(--font-serif);
+  --font-mono: var(--font-mono);
+}
+
+:root {
+  color-scheme: light;
+}
+
+::selection {
+  background-color: #fde68a;
+  color: #171614;
+}
+
+/* Subtle custom scrollbars matching paper palette */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: #f1ede5;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #d2cbc0;
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #b7afa1;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+textarea,
+input,
+select {
+  caret-color: #171614;
+}
