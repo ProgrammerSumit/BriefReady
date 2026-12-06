@@ -3,15 +3,17 @@
 import { useEffect, useState } from "react";
 import {
   AlertCircle,
+  ArrowLeft,
   BookmarkCheck,
   Check,
   Copy,
   Download,
   KeyRound,
 } from "lucide-react";
+import { BriefLoadingScreen } from "@/components/BriefLoadingScreen";
 import { EditableBriefCanvas } from "@/components/EditableBriefCanvas";
 import { ElephantMemoryPanel } from "@/components/ElephantMemoryPanel";
-import { OriginalRequestPanel } from "@/components/OriginalRequestPanel";
+import { PromptLanding } from "@/components/PromptLanding";
 import { briefToMarkdown, questionsToEmailText } from "@/lib/brief-utils";
 import { DEFAULT_ELEPHANT_PREFERENCES } from "@/lib/samples";
 import type {
@@ -23,21 +25,22 @@ import type {
 const PREFS_STORAGE_KEY = "briefready.elephant.v1";
 const DRAFT_STORAGE_KEY = "briefready.draft.v1";
 
+type PageStage = "compose" | "loading" | "brief";
+
 export default function BriefReadyPage() {
+  const [stage, setStage] = useState<PageStage>("compose");
   const [requestText, setRequestText] = useState("");
   const [brief, setBrief] = useState<BriefDocument | null>(null);
+  const [savedDraft, setSavedDraft] = useState<BriefDocument | null>(null);
   const [preferences, setPreferences] = useState<ElephantPreferences>(
     DEFAULT_ELEPHANT_PREFERENCES
   );
   const [showElephantMemory, setShowElephantMemory] = useState(false);
 
-  const [viewMode, setViewMode] = useState<"edit" | "quoted">("edit");
-  const [activeQuote, setActiveQuote] = useState<string | null>(null);
-
-  const [isGenerating, setIsGenerating] = useState(false);
-  const [generationStage, setGenerationStage] = useState<
-    "idle" | "goldfish" | "elephant"
-  >("idle");
+  const [generationStage, setGenerationStage] = useState<"goldfish" | "elephant">(
+    "goldfish"
+  );
+  const [isRefining, setIsRefining] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const [apiHealth, setApiHealth] = useState<{
@@ -49,7 +52,34 @@ export default function BriefReadyPage() {
   const [briefCopied, setBriefCopied] = useState(false);
   const [questionsCopied, setQuestionsCopied] = useState(false);
 
-  // Restore Elephant Memory & last draft from localStorage
+  function navigateStage(next: PageStage, updateHistory = true) {
+    const apply = () => {
+      setStage(next);
+      if (typeof window !== "undefined") {
+        window.scrollTo({ top: 0, behavior: "instant" });
+        if (updateHistory) {
+          const targetHash = next === "brief" ? "#brief" : "#";
+          if (window.location.hash !== targetHash) {
+            window.history.pushState({ stage: next }, "", targetHash);
+          }
+        }
+      }
+    };
+
+    const docWithVT = document as Document & {
+      startViewTransition?: (cb: () => void) => void;
+    };
+    if (
+      typeof docWithVT.startViewTransition === "function" &&
+      !window.matchMedia("(prefers-reduced-motion: reduce)").matches
+    ) {
+      docWithVT.startViewTransition(apply);
+    } else {
+      apply();
+    }
+  }
+
+  // Restore Elephant Memory & offer previous draft without crowding landing page
   useEffect(() => {
     try {
       const savedPrefs = localStorage.getItem(PREFS_STORAGE_KEY);
@@ -68,11 +98,11 @@ export default function BriefReadyPage() {
         });
       }
 
-      const savedDraft = localStorage.getItem(DRAFT_STORAGE_KEY);
-      if (savedDraft) {
-        const parsedBrief = JSON.parse(savedDraft) as BriefDocument;
+      const rawDraft = localStorage.getItem(DRAFT_STORAGE_KEY);
+      if (rawDraft) {
+        const parsedBrief = JSON.parse(rawDraft) as BriefDocument;
         if (parsedBrief?.originalRequest) {
-          setBrief({
+          const normalized: BriefDocument = {
             ...parsedBrief,
             clarificationRounds: Array.isArray(parsedBrief.clarificationRounds)
               ? parsedBrief.clarificationRounds
@@ -81,15 +111,36 @@ export default function BriefReadyPage() {
               ...parsedBrief.agentNotes,
               round: parsedBrief.agentNotes?.round || 1,
             },
-          });
-          setRequestText(parsedBrief.originalRequest);
-          setViewMode("quoted");
+          };
+          setSavedDraft(normalized);
+          if (window.location.hash === "#brief") {
+            setBrief(normalized);
+            setRequestText(normalized.originalRequest);
+            setStage("brief");
+          }
         }
       }
     } catch {
-      // Ignore corrupted local storage and keep defaults
+      // Ignore corrupted local storage
     }
   }, []);
+
+  // Support browser Back/Forward between prompt and brief pages
+  useEffect(() => {
+    function handlePopState() {
+      if (window.location.hash === "#brief" && (brief || savedDraft)) {
+        if (!brief && savedDraft) {
+          setBrief(savedDraft);
+          setRequestText(savedDraft.originalRequest);
+        }
+        setStage("brief");
+      } else {
+        setStage("compose");
+      }
+    }
+    window.addEventListener("popstate", handlePopState);
+    return () => window.removeEventListener("popstate", handlePopState);
+  }, [brief, savedDraft]);
 
   // Persist Elephant preferences
   useEffect(() => {
@@ -105,8 +156,7 @@ export default function BriefReadyPage() {
     try {
       if (brief) {
         localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(brief));
-      } else {
-        localStorage.removeItem(DRAFT_STORAGE_KEY);
+        setSavedDraft(brief);
       }
     } catch {
       // Ignore storage quota issues
@@ -139,16 +189,18 @@ export default function BriefReadyPage() {
 
   async function runBriefGeneration(
     sourceText: string,
-    clarificationRounds: ClarificationRound[]
+    clarificationRounds: ClarificationRound[],
+    refining: boolean
   ) {
     setErrorMessage(null);
-    setActiveQuote(null);
-    setIsGenerating(true);
+    setShowElephantMemory(false);
+    setIsRefining(refining);
     setGenerationStage("goldfish");
+    navigateStage("loading", false);
 
     const stageTimer = window.setTimeout(() => {
       setGenerationStage("elephant");
-    }, 2400);
+    }, 2200);
 
     try {
       const response = await fetch("/api/brief", {
@@ -173,27 +225,28 @@ export default function BriefReadyPage() {
       }
 
       setBrief(payload.brief);
-      setViewMode("quoted");
+      setSavedDraft(payload.brief);
+      navigateStage("brief");
     } catch (err) {
       setErrorMessage(
         err instanceof Error
           ? err.message
           : "Unexpected error generating brief."
       );
+      navigateStage(refining && brief ? "brief" : "compose", false);
     } finally {
       window.clearTimeout(stageTimer);
-      setIsGenerating(false);
-      setGenerationStage("idle");
+      setIsRefining(false);
     }
   }
 
   async function handleGenerate() {
-    if (!requestText.trim() || isGenerating) return;
-    await runBriefGeneration(requestText, []);
+    if (!requestText.trim() || stage === "loading") return;
+    await runBriefGeneration(requestText, [], false);
   }
 
   async function handleSubmitAnswers() {
-    if (!brief || isGenerating) return;
+    if (!brief || stage === "loading") return;
 
     const answeredItems = brief.clientQuestions
       .filter((q) => (q.answer || "").trim().length > 0)
@@ -213,20 +266,20 @@ export default function BriefReadyPage() {
     };
 
     const source = brief.originalRequest || requestText;
-    await runBriefGeneration(source, [...existingRounds, nextRound]);
+    await runBriefGeneration(source, [...existingRounds, nextRound], true);
   }
 
-  function handleClearAll() {
-    setRequestText("");
-    setBrief(null);
-    setActiveQuote(null);
+  function handleBackToPrompt() {
     setErrorMessage(null);
-    setViewMode("edit");
+    navigateStage("compose");
   }
 
-  function handleHighlightQuote(quote: string) {
-    setActiveQuote(quote);
-    setViewMode("quoted");
+  function handleResumeDraft() {
+    if (!savedDraft) return;
+    setBrief(savedDraft);
+    setRequestText(savedDraft.originalRequest);
+    setErrorMessage(null);
+    navigateStage("brief");
   }
 
   async function handleCopyFullBrief() {
@@ -263,96 +316,98 @@ export default function BriefReadyPage() {
 
   return (
     <div className="min-h-screen bg-[#F6F4EF] text-[#171614]">
-      {/* Header */}
-      <header className="sticky top-0 z-20 border-b border-[#E5E0D8] bg-[#F6F4EF]/95 backdrop-blur-sm">
-        <div className="mx-auto flex max-w-[1380px] flex-wrap items-center justify-between gap-3 px-4 py-3.5 sm:px-6">
-          <div className="flex items-baseline gap-3">
-            <h1 className="font-serif text-3xl tracking-tight text-[#171614]">
+      {/* Minimal Top Bar */}
+      <header className="sticky top-0 z-20 border-b border-[#E5E0D8]/80 bg-[#F6F4EF]/90 backdrop-blur-sm">
+        <div className="mx-auto flex max-w-[1040px] flex-wrap items-center justify-between gap-3 px-4 py-3.5 sm:px-6">
+          <div className="flex items-center gap-3">
+            {stage === "brief" && (
+              <button
+                type="button"
+                onClick={handleBackToPrompt}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#E5E0D8] bg-white px-2.5 py-1.5 text-xs font-medium text-[#3D3A35] transition-colors hover:border-[#171614] hover:text-[#171614]"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" strokeWidth={1.75} />
+                New Request
+              </button>
+            )}
+            <h1 className="font-serif text-2xl tracking-tight text-[#171614] sm:text-3xl">
               BriefReady
             </h1>
-            <span className="hidden text-xs text-[#5A564F] sm:inline">
-              Goldfish + Elephant Project Brief Studio
-            </span>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {apiHealth.checked && (
-              <span
-                className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium ${
-                  apiHealth.configured
-                    ? "border-[#BBF7D0] bg-[#ECFDF5] text-[#166534]"
-                    : "border-[#FDE68A] bg-[#FFFBEB] text-[#92400E]"
-                }`}
-                title={
-                  apiHealth.configured
-                    ? `Connected via .env.local (${apiHealth.model})`
-                    : "Add GEMINI_API_KEY to .env.local and restart the dev server"
-                }
-              >
+            {apiHealth.checked && !apiHealth.configured && (
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-[#FDE68A] bg-[#FFFBEB] px-2.5 py-1 text-xs font-medium text-[#92400E]">
                 <KeyRound className="h-3.5 w-3.5" strokeWidth={1.75} />
-                {apiHealth.configured ? "Gemini Ready" : "API Key Needed"}
+                API Key Needed
               </span>
             )}
 
-            <button
-              type="button"
-              onClick={() => setShowElephantMemory((prev) => !prev)}
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
-                showElephantMemory
-                  ? "border-[#3730A3] bg-[#3730A3] text-white"
-                  : "border-[#C7D2FE] bg-[#EEF2FF] text-[#3730A3] hover:bg-[#E0E7FF]"
-              }`}
-            >
-              <BookmarkCheck className="h-3.5 w-3.5" strokeWidth={1.75} />
-              <span className="tabular-nums">
-                Elephant Memory ({preferences.customRules.length})
-              </span>
-            </button>
+            {stage !== "loading" && (
+              <button
+                type="button"
+                onClick={() => setShowElephantMemory((prev) => !prev)}
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
+                  showElephantMemory
+                    ? "border-[#3730A3] bg-[#3730A3] text-white"
+                    : "border-[#E0E7FF] bg-white text-[#3730A3] hover:bg-[#EEF2FF]"
+                }`}
+              >
+                <BookmarkCheck className="h-3.5 w-3.5" strokeWidth={1.75} />
+                <span className="tabular-nums">
+                  Elephant Memory ({preferences.customRules.length})
+                </span>
+              </button>
+            )}
 
-            <button
-              type="button"
-              onClick={handleCopyFullBrief}
-              disabled={!brief}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[#171614] px-3.5 py-1.5 text-xs font-semibold text-[#FAF8F5] transition-colors hover:bg-[#2C2A27] disabled:cursor-not-allowed disabled:bg-[#C2BBB0]"
-            >
-              {briefCopied ? (
-                <>
-                  <Check className="h-3.5 w-3.5" strokeWidth={2} />
-                  Copied Brief
-                </>
-              ) : (
-                <>
-                  <Copy className="h-3.5 w-3.5" strokeWidth={1.75} />
-                  Copy Brief
-                </>
-              )}
-            </button>
+            {stage === "brief" && brief && (
+              <>
+                <button
+                  type="button"
+                  onClick={handleCopyFullBrief}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#171614] px-3.5 py-1.5 text-xs font-semibold text-[#FAF8F5] transition-colors hover:bg-[#2C2A27]"
+                >
+                  {briefCopied ? (
+                    <>
+                      <Check className="h-3.5 w-3.5" strokeWidth={2} />
+                      Copied Brief
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3.5 w-3.5" strokeWidth={1.75} />
+                      Copy Brief
+                    </>
+                  )}
+                </button>
 
-            <button
-              type="button"
-              onClick={handleDownloadMarkdown}
-              disabled={!brief}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[#D8D1C5] bg-white px-3 py-1.5 text-xs font-semibold text-[#171614] transition-colors hover:bg-[#FAF9F6] disabled:cursor-not-allowed disabled:opacity-40"
-              title="Download edited brief as Markdown (.md)"
-            >
-              <Download className="h-3.5 w-3.5" strokeWidth={1.75} />
-              .md
-            </button>
+                <button
+                  type="button"
+                  onClick={handleDownloadMarkdown}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#D8D1C5] bg-white px-3 py-1.5 text-xs font-semibold text-[#171614] transition-colors hover:bg-[#FAF9F6]"
+                  title="Download edited brief as Markdown (.md)"
+                >
+                  <Download className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  .md
+                </button>
+              </>
+            )}
           </div>
         </div>
       </header>
 
-      <main className="mx-auto max-w-[1380px] space-y-5 px-4 py-6 sm:px-6">
-        {/* Missing API key setup guidance */}
-        {apiHealth.checked && !apiHealth.configured && (
-          <div
-            role="status"
-            className="flex flex-wrap items-start justify-between gap-3 rounded-xl border border-[#FCD34D] bg-[#FFFBEB] px-4 py-3 text-xs text-[#78350F]"
-          >
-            <div className="flex items-start gap-2.5">
+      {/* Optional Setup / Memory / Error Notices */}
+      {(showElephantMemory ||
+        errorMessage ||
+        (apiHealth.checked && !apiHealth.configured)) && (
+        <div className="mx-auto max-w-[840px] space-y-3 px-4 pt-5 sm:px-6">
+          {apiHealth.checked && !apiHealth.configured && (
+            <div
+              role="status"
+              className="flex items-start gap-2.5 rounded-xl border border-[#FCD34D] bg-[#FFFBEB] px-4 py-3 text-xs text-[#78350F]"
+            >
               <KeyRound className="mt-0.5 h-4 w-4 shrink-0 text-[#B45309]" />
               <div>
-                <p className="font-semibold text-[#78350F]">
+                <p className="font-semibold">
                   One quick setup step: add your Google AI Studio key
                 </p>
                 <p className="mt-0.5 leading-relaxed">
@@ -364,69 +419,67 @@ export default function BriefReadyPage() {
                   <code className="rounded bg-[#FEF3C7] px-1.5 py-0.5 font-mono text-[11px] font-medium">
                     GEMINI_API_KEY=
                   </code>
-                  , and restart{" "}
-                  <code className="rounded bg-[#FEF3C7] px-1.5 py-0.5 font-mono text-[11px] font-medium">
-                    npm run dev
-                  </code>
-                  .
+                  , and restart the server.
                 </p>
               </div>
             </div>
-          </div>
-        )}
+          )}
 
-        {/* Collapsible Elephant Memory Panel */}
-        {showElephantMemory && (
-          <ElephantMemoryPanel
-            preferences={preferences}
-            onChange={setPreferences}
-            onClose={() => setShowElephantMemory(false)}
+          {showElephantMemory && (
+            <ElephantMemoryPanel
+              preferences={preferences}
+              onChange={setPreferences}
+              onClose={() => setShowElephantMemory(false)}
+            />
+          )}
+
+          {errorMessage && (
+            <div
+              role="alert"
+              className="flex items-start gap-2.5 rounded-xl border border-[#FDA4AF] bg-[#FFF1F2] px-4 py-3 text-xs text-[#9F1239]"
+            >
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+              <div className="space-y-0.5">
+                <p className="font-semibold">Could not generate brief</p>
+                <p>{errorMessage}</p>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Stage-based View */}
+      <main>
+        {stage === "compose" && (
+          <PromptLanding
+            requestText={requestText}
+            onChangeRequest={setRequestText}
+            onGenerate={handleGenerate}
+            resumeDraftTitle={savedDraft ? savedDraft.projectTitle : null}
+            onResumeDraft={handleResumeDraft}
           />
         )}
 
-        {/* Error Alert */}
-        {errorMessage && (
-          <div
-            role="alert"
-            className="flex items-start gap-2.5 rounded-xl border border-[#FDA4AF] bg-[#FFF1F2] px-4 py-3 text-xs text-[#9F1239]"
-          >
-            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-            <div className="space-y-0.5">
-              <p className="font-semibold">Could not generate brief</p>
-              <p>{errorMessage}</p>
-            </div>
-          </div>
+        {stage === "loading" && (
+          <BriefLoadingScreen
+            stage={generationStage}
+            requestPreview={
+              isRefining && brief ? brief.originalRequest : requestText
+            }
+            isRefining={isRefining}
+          />
         )}
 
-        {/* Two-Pane Workspace */}
-        <div className="grid items-start gap-6 lg:grid-cols-[440px_1fr]">
-          <div className="lg:sticky lg:top-20">
-            <OriginalRequestPanel
-              requestText={requestText}
-              onChangeRequest={setRequestText}
-              quotedOriginal={brief ? brief.originalRequest : null}
-              activeQuote={activeQuote}
-              onClearActiveQuote={() => setActiveQuote(null)}
-              viewMode={viewMode}
-              onChangeViewMode={setViewMode}
-              isGenerating={isGenerating}
-              generationStage={generationStage}
-              onGenerate={handleGenerate}
-              onClearAll={handleClearAll}
-            />
-          </div>
-
+        {stage === "brief" && brief && (
           <EditableBriefCanvas
             brief={brief}
             onChangeBrief={setBrief}
-            onHighlightQuote={handleHighlightQuote}
             onCopyQuestions={handleCopyQuestions}
             questionsCopied={questionsCopied}
             onSubmitAnswers={handleSubmitAnswers}
-            isGenerating={isGenerating}
-            generationStage={generationStage}
+            isGenerating={false}
           />
-        </div>
+        )}
       </main>
     </div>
   );
