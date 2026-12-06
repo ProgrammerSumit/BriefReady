@@ -65,7 +65,64 @@ function makeId(prefix: string, index: number): string {
 }
 
 function getModelName(): string {
-  return process.env.GEMINI_MODEL?.trim() || "gemini-3.5-flash-lite";
+  return process.env.GEMINI_MODEL?.trim() || "gemini-4-hydrogen";
+}
+
+function getFallbackModelName(): string {
+  return process.env.GEMINI_FALLBACK_MODEL?.trim() || "gemini-3.5-flash-lite";
+}
+
+function isTransientCapacityError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return (
+    message.includes("503") ||
+    message.includes("UNAVAILABLE") ||
+    message.includes("high demand") ||
+    message.includes("429") ||
+    message.includes("RESOURCE_EXHAUSTED")
+  );
+}
+
+async function generateJsonWithFallback<T>(
+  ai: GoogleGenAI,
+  primaryModel: string,
+  params: Omit<Parameters<GoogleGenAI["models"]["generateContent"]>[0], "model">,
+  stageLabel: string
+): Promise<{ data: T; modelUsed: string }> {
+  const fallbackModel = getFallbackModelName();
+  const candidates =
+    primaryModel === fallbackModel
+      ? [primaryModel]
+      : [primaryModel, primaryModel, fallbackModel];
+
+  let lastError: unknown;
+  for (let i = 0; i < candidates.length; i++) {
+    const model = candidates[i];
+    try {
+      const response = await ai.models.generateContent({ ...params, model });
+      const raw = response.text;
+      if (!raw) {
+        throw new Error(`${stageLabel} returned an empty response from Gemini.`);
+      }
+      return {
+        data: JSON.parse(raw) as T,
+        modelUsed:
+          model === primaryModel
+            ? model
+            : `${model} (fallback after ${primaryModel} demand spike)`,
+      };
+    } catch (error) {
+      lastError = error;
+      if (!isTransientCapacityError(error) || i === candidates.length - 1) {
+        throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 750));
+    }
+  }
+
+  throw lastError instanceof Error
+    ? lastError
+    : new Error(`${stageLabel} failed.`);
 }
 
 function formatClarificationRounds(rounds: ClarificationRound[]): string {
@@ -128,70 +185,74 @@ export async function generateBriefWithAgents(
     formattedRounds,
   ].join("\n");
 
-  const goldfishResponse = await ai.models.generateContent({
-    model,
-    contents: goldfishPrompt,
-    config: {
-      systemInstruction: GOLDFISH_SYSTEM_PROMPT,
-      temperature: 0.2,
-      responseMimeType: "application/json",
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          auditSummary: { type: Type.STRING },
-          confirmedFacts: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                title: { type: Type.STRING },
-                detail: { type: Type.STRING },
-                quote: { type: Type.STRING },
+  const { data: goldfishAudit, modelUsed: goldfishModel } =
+    await generateJsonWithFallback<GoldfishAudit>(
+      ai,
+      model,
+      {
+        contents: goldfishPrompt,
+        config: {
+          systemInstruction: GOLDFISH_SYSTEM_PROMPT,
+          temperature: 0.2,
+          responseMimeType: "application/json",
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              auditSummary: { type: Type.STRING },
+              confirmedFacts: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    title: { type: Type.STRING },
+                    detail: { type: Type.STRING },
+                    quote: { type: Type.STRING },
+                  },
+                  required: ["title", "detail", "quote"],
+                },
               },
-              required: ["title", "detail", "quote"],
-            },
-          },
-          unclearPhrases: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                phrase: { type: Type.STRING },
-                quote: { type: Type.STRING },
-                ambiguity: { type: Type.STRING },
-                clarificationNeeded: { type: Type.STRING },
+              unclearPhrases: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    phrase: { type: Type.STRING },
+                    quote: { type: Type.STRING },
+                    ambiguity: { type: Type.STRING },
+                    clarificationNeeded: { type: Type.STRING },
+                  },
+                  required: [
+                    "phrase",
+                    "quote",
+                    "ambiguity",
+                    "clarificationNeeded",
+                  ],
+                },
               },
-              required: ["phrase", "quote", "ambiguity", "clarificationNeeded"],
-            },
-          },
-          missingDecisions: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                topic: { type: Type.STRING },
-                whyItMatters: { type: Type.STRING },
-                suggestedOptions: { type: Type.STRING },
+              missingDecisions: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    topic: { type: Type.STRING },
+                    whyItMatters: { type: Type.STRING },
+                    suggestedOptions: { type: Type.STRING },
+                  },
+                  required: ["topic", "whyItMatters", "suggestedOptions"],
+                },
               },
-              required: ["topic", "whyItMatters", "suggestedOptions"],
             },
+            required: [
+              "auditSummary",
+              "confirmedFacts",
+              "unclearPhrases",
+              "missingDecisions",
+            ],
           },
         },
-        required: [
-          "auditSummary",
-          "confirmedFacts",
-          "unclearPhrases",
-          "missingDecisions",
-        ],
       },
-    },
-  });
-
-  const goldfishRaw = goldfishResponse.text;
-  if (!goldfishRaw) {
-    throw new Error("Goldfish audit returned an empty response from Gemini.");
-  }
-  const goldfishAudit = JSON.parse(goldfishRaw) as GoldfishAudit;
+      "Goldfish audit"
+    );
 
   // Pass 2: Elephant — synthesize brief with user's standing preferences + clarification history
   const elephantPrompt = [
@@ -217,106 +278,7 @@ export async function generateBriefWithAgents(
     JSON.stringify(goldfishAudit, null, 2),
   ].join("\n");
 
-  const elephantResponse = await ai.models.generateContent({
-    model,
-    contents: elephantPrompt,
-    config: {
-      systemInstruction: ELEPHANT_SYSTEM_PROMPT,
-      temperature: 0.25,
-      responseMimeType: "application/json",
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          projectTitle: { type: Type.STRING },
-          executiveSummary: { type: Type.STRING },
-          confirmedRequirements: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                title: { type: Type.STRING },
-                detail: { type: Type.STRING },
-                quote: { type: Type.STRING },
-              },
-              required: ["title", "detail", "quote"],
-            },
-          },
-          unclearWording: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                phrase: { type: Type.STRING },
-                quote: { type: Type.STRING },
-                ambiguity: { type: Type.STRING },
-                clarificationNeeded: { type: Type.STRING },
-              },
-              required: ["phrase", "quote", "ambiguity", "clarificationNeeded"],
-            },
-          },
-          missingDecisions: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                topic: { type: Type.STRING },
-                whyItMatters: { type: Type.STRING },
-                suggestedOptions: { type: Type.STRING },
-              },
-              required: ["topic", "whyItMatters", "suggestedOptions"],
-            },
-          },
-          deliverables: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                title: { type: Type.STRING },
-                category: { type: Type.STRING },
-                status: { type: Type.STRING, enum: ["confirmed", "tbd"] },
-                sourceQuote: { type: Type.STRING },
-              },
-              required: ["title", "category", "status"],
-            },
-          },
-          clientQuestions: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                question: { type: Type.STRING },
-                priority: { type: Type.STRING, enum: ["high", "medium"] },
-                linkedTo: { type: Type.STRING },
-                reason: { type: Type.STRING },
-              },
-              required: ["question", "priority", "linkedTo", "reason"],
-            },
-          },
-          appliedPreferences: {
-            type: Type.ARRAY,
-            items: { type: Type.STRING },
-          },
-        },
-        required: [
-          "projectTitle",
-          "executiveSummary",
-          "confirmedRequirements",
-          "unclearWording",
-          "missingDecisions",
-          "deliverables",
-          "clientQuestions",
-          "appliedPreferences",
-        ],
-      },
-    },
-  });
-
-  const elephantRaw = elephantResponse.text;
-  if (!elephantRaw) {
-    throw new Error("Elephant synthesizer returned an empty response from Gemini.");
-  }
-
-  const parsed = JSON.parse(elephantRaw) as {
+  type ElephantParsed = {
     projectTitle: string;
     executiveSummary: string;
     confirmedRequirements: Array<{
@@ -349,6 +311,110 @@ export async function generateBriefWithAgents(
     }>;
     appliedPreferences: string[];
   };
+
+  const { data: parsed, modelUsed: elephantModel } =
+    await generateJsonWithFallback<ElephantParsed>(
+      ai,
+      model,
+      {
+        contents: elephantPrompt,
+        config: {
+          systemInstruction: ELEPHANT_SYSTEM_PROMPT,
+          temperature: 0.25,
+          responseMimeType: "application/json",
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              projectTitle: { type: Type.STRING },
+              executiveSummary: { type: Type.STRING },
+              confirmedRequirements: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    title: { type: Type.STRING },
+                    detail: { type: Type.STRING },
+                    quote: { type: Type.STRING },
+                  },
+                  required: ["title", "detail", "quote"],
+                },
+              },
+              unclearWording: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    phrase: { type: Type.STRING },
+                    quote: { type: Type.STRING },
+                    ambiguity: { type: Type.STRING },
+                    clarificationNeeded: { type: Type.STRING },
+                  },
+                  required: [
+                    "phrase",
+                    "quote",
+                    "ambiguity",
+                    "clarificationNeeded",
+                  ],
+                },
+              },
+              missingDecisions: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    topic: { type: Type.STRING },
+                    whyItMatters: { type: Type.STRING },
+                    suggestedOptions: { type: Type.STRING },
+                  },
+                  required: ["topic", "whyItMatters", "suggestedOptions"],
+                },
+              },
+              deliverables: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    title: { type: Type.STRING },
+                    category: { type: Type.STRING },
+                    status: { type: Type.STRING, enum: ["confirmed", "tbd"] },
+                    sourceQuote: { type: Type.STRING },
+                  },
+                  required: ["title", "category", "status"],
+                },
+              },
+              clientQuestions: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    question: { type: Type.STRING },
+                    priority: { type: Type.STRING, enum: ["high", "medium"] },
+                    linkedTo: { type: Type.STRING },
+                    reason: { type: Type.STRING },
+                  },
+                  required: ["question", "priority", "linkedTo", "reason"],
+                },
+              },
+              appliedPreferences: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+              },
+            },
+            required: [
+              "projectTitle",
+              "executiveSummary",
+              "confirmedRequirements",
+              "unclearWording",
+              "missingDecisions",
+              "deliverables",
+              "clientQuestions",
+              "appliedPreferences",
+            ],
+          },
+        },
+      },
+      "Elephant synthesizer"
+    );
 
   return {
     projectTitle: parsed.projectTitle || "Untitled Project Brief",
@@ -395,7 +461,10 @@ export async function generateBriefWithAgents(
     agentNotes: {
       goldfishAuditSummary: goldfishAudit.auditSummary || "",
       elephantAppliedPreferences: parsed.appliedPreferences || [],
-      modelUsed: model,
+      modelUsed:
+        goldfishModel === elephantModel
+          ? elephantModel
+          : `${goldfishModel} / ${elephantModel}`,
       generatedAt: new Date().toISOString(),
       round: currentRound,
     },
